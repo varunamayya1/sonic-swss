@@ -36,6 +36,10 @@ private:
 
     struct LagRunnerAttrs
     {
+        int min_links = 0;
+        bool fallback = false;
+        uint16_t fallback_timeout = 90;
+        bool fast_rate = false;
         bool active = true;
     };
 

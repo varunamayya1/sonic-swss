@@ -27,6 +27,8 @@
 using namespace std;
 using namespace swss;
 
+#define DEFAULT_LACP_FALLBACK_TIMEOUT 90
+
 
 TeamMgr::TeamMgr(DBConnector *confDb, DBConnector *applDb, DBConnector *statDb,
         const vector<TableConnector> &tables) :
@@ -326,12 +328,17 @@ void TeamMgr::doLagTask(Consumer &consumer)
             }
 
             LagRunnerAttrs runner_attrs;
+            runner_attrs.min_links = min_links;
+            runner_attrs.fallback = fallback;
+            runner_attrs.fallback_timeout = static_cast<uint16_t>(fallback_timeout != 0 ?
+                fallback_timeout : DEFAULT_LACP_FALLBACK_TIMEOUT);
+            runner_attrs.fast_rate = fast_rate;
             runner_attrs.active = active;
             bool need_recreate = false;
 
             if (m_lagList.find(alias) == m_lagList.end())
             {
-                if (addLag(alias, min_links, fallback, fast_rate, fallback_timeout, active) == task_need_retry)
+                if (addLag(alias, min_links, fallback, fast_rate, runner_attrs.fallback_timeout, active) == task_need_retry)
                 {
                     // If LAG creation fails, we need to clean up any potentially orphaned teamd processes
                     removeLag(alias);
@@ -365,7 +372,12 @@ void TeamMgr::doLagTask(Consumer &consumer)
                 }
 
                 const LagRunnerAttrs &cur = m_lagRunnerAttrs[alias];
-                bool runner_changed = cur.active != runner_attrs.active;
+                bool runner_changed =
+                    cur.min_links != runner_attrs.min_links ||
+                    cur.fallback != runner_attrs.fallback ||
+                    cur.fallback_timeout != runner_attrs.fallback_timeout ||
+                    cur.fast_rate != runner_attrs.fast_rate ||
+                    cur.active != runner_attrs.active;
 
                 if (!need_recreate && runner_changed)
                 {
@@ -387,7 +399,7 @@ void TeamMgr::doLagTask(Consumer &consumer)
                     removeLag(alias);
                     m_lagList.erase(alias);
                     m_lagRunnerAttrs.erase(alias);
-                    if (addLag(alias, min_links, fallback, fast_rate, fallback_timeout, active) == task_need_retry)
+                    if (addLag(alias, min_links, fallback, fast_rate, runner_attrs.fallback_timeout, active) == task_need_retry)
                     {
                         // The next SET goes through the create path, which
                         // re-adds the members.
@@ -730,6 +742,50 @@ bool TeamMgr::setLagRunnerAttrs(const string &alias, const LagRunnerAttrs &attrs
             return false;
         }
         cur.active = attrs.active;
+    }
+
+    if (attrs.min_links != cur.min_links)
+    {
+        // teamd defaults min_ports to 1 when unset (0) at create time.
+        int min_ports = attrs.min_links != 0 ? attrs.min_links : 1;
+        if (!setLagRunnerAttr(alias, "runner.min_ports", to_string(min_ports)))
+        {
+            return false;
+        }
+        cur.min_links = attrs.min_links;
+    }
+
+    if (attrs.fallback != cur.fallback)
+    {
+        if (!setLagRunnerAttr(alias, "runner.fallback", attrs.fallback ? "true" : "false"))
+        {
+            return false;
+        }
+    }
+
+    /* Re-enabling fallback must (re)apply the timeout even when the cached value
+     * already matches CONFIG, because teamd clears its timeout when fallback is
+     * disabled and restores the default when it is enabled again. The cached
+     * fallback value is only updated once the timeout is applied, so a retry
+     * after a failure here sends the timeout again. */
+    if (attrs.fallback && (!cur.fallback || attrs.fallback_timeout != cur.fallback_timeout))
+    {
+        if (!setLagRunnerAttr(alias, "runner.fallback_timeout",
+                              to_string(attrs.fallback_timeout)))
+        {
+            return false;
+        }
+    }
+    cur.fallback = attrs.fallback;
+    cur.fallback_timeout = attrs.fallback_timeout;
+
+    if (attrs.fast_rate != cur.fast_rate)
+    {
+        if (!setLagRunnerAttr(alias, "runner.fast_rate", attrs.fast_rate ? "true" : "false"))
+        {
+            return false;
+        }
+        cur.fast_rate = attrs.fast_rate;
     }
 
     return true;

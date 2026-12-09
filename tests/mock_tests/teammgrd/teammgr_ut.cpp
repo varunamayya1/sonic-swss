@@ -469,6 +469,268 @@ namespace teammgr_ut
         EXPECT_EQ(mockKillCommands.size(), 0);
     }
 
+    TEST_F(TeamMgrTest, testAddLagWithFallbackTimeout)
+    {
+        swss::TeamMgr teammgr(m_config_db.get(), m_app_db.get(), m_state_db.get(), cfg_lag_tables);
+        swss::Table cfg_lag_table = swss::Table(m_config_db.get(), CFG_LAG_TABLE_NAME);
+        cfg_lag_table.set("PortChannel601", { { "admin_status", "up" },
+                                            { "mtu", "9100" },
+                                            { "lacp_key", "auto" },
+                                            { "fallback", "true" },
+                                            { "fallback_timeout", "120" } });
+        teammgr.addExistingData(&cfg_lag_table);
+        teammgr.doTask();
+        ASSERT_NE(mockCallArgs.size(), 0);
+        EXPECT_NE(mockCallArgs.front().find("/usr/bin/teamd -r -t PortChannel601"), std::string::npos);
+        EXPECT_NE(mockCallArgs.front().find("\"fallback\":true"), std::string::npos);
+        EXPECT_NE(mockCallArgs.front().find("\"fallback_timeout\":120"), std::string::npos);
+    }
+
+    TEST_F(TeamMgrTest, testAddLagFallbackUsesDefaultTimeout)
+    {
+        swss::TeamMgr teammgr(m_config_db.get(), m_app_db.get(), m_state_db.get(), cfg_lag_tables);
+        swss::Table cfg_lag_table = swss::Table(m_config_db.get(), CFG_LAG_TABLE_NAME);
+        cfg_lag_table.set("PortChannel602", { { "admin_status", "up" },
+                                            { "mtu", "9100" },
+                                            { "lacp_key", "auto" },
+                                            { "fallback", "true" } });
+        teammgr.addExistingData(&cfg_lag_table);
+        teammgr.doTask();
+        ASSERT_NE(mockCallArgs.size(), 0);
+        EXPECT_NE(mockCallArgs.front().find("/usr/bin/teamd -r -t PortChannel602"), std::string::npos);
+        EXPECT_NE(mockCallArgs.front().find("\"fallback\":true"), std::string::npos);
+        EXPECT_NE(mockCallArgs.front().find("\"fallback_timeout\":90"), std::string::npos);
+    }
+
+    TEST_F(TeamMgrTest, testAddLagFallbackTimeoutIgnoredWithoutFallback)
+    {
+        swss::TeamMgr teammgr(m_config_db.get(), m_app_db.get(), m_state_db.get(), cfg_lag_tables);
+        swss::Table cfg_lag_table = swss::Table(m_config_db.get(), CFG_LAG_TABLE_NAME);
+        cfg_lag_table.set("PortChannel603", { { "admin_status", "up" },
+                                            { "mtu", "9100" },
+                                            { "lacp_key", "auto" },
+                                            { "fallback_timeout", "120" } });
+        teammgr.addExistingData(&cfg_lag_table);
+        teammgr.doTask();
+        ASSERT_NE(mockCallArgs.size(), 0);
+        EXPECT_NE(mockCallArgs.front().find("/usr/bin/teamd -r -t PortChannel603"), std::string::npos);
+        EXPECT_EQ(mockCallArgs.front().find("\"fallback\""), std::string::npos);
+        EXPECT_EQ(mockCallArgs.front().find("\"fallback_timeout\""), std::string::npos);
+    }
+
+    TEST_F(TeamMgrTest, testRuntimeRunnerAttrHotUpdate)
+    {
+        swss::TeamMgr teammgr(m_config_db.get(), m_app_db.get(), m_state_db.get(), cfg_lag_tables);
+        swss::Table cfg_lag_table = swss::Table(m_config_db.get(), CFG_LAG_TABLE_NAME);
+        cfg_lag_table.set("PortChannel704", { { "admin_status", "up" },
+                                            { "mtu", "9100" },
+                                            { "lacp_key", "auto" },
+                                            { "min_links", "1" },
+                                            { "fallback", "false" },
+                                            { "fast_rate", "false" } });
+        teammgr.addExistingData(&cfg_lag_table);
+        teammgr.doTask();
+        ASSERT_NE(mockCallArgs.size(), 0);
+        EXPECT_NE(mockCallArgs.front().find("/usr/bin/teamd -r -t PortChannel704"), std::string::npos);
+
+        size_t calls_after_create = mockCallArgs.size();
+        mockKillCommands.clear();
+
+        cfg_lag_table.set("PortChannel704", { { "admin_status", "up" },
+                                            { "mtu", "9100" },
+                                            { "lacp_key", "auto" },
+                                            { "min_links", "2" },
+                                            { "fallback", "true" },
+                                            { "fallback_timeout", "120" },
+                                            { "fast_rate", "true" } });
+        teammgr.addExistingData(&cfg_lag_table);
+        teammgr.doTask();
+
+        bool saw_min_ports = false;
+        bool saw_fallback = false;
+        bool saw_timeout = false;
+        bool saw_fast_rate = false;
+        bool saw_recreate = false;
+        for (size_t i = calls_after_create; i < mockCallArgs.size(); i++)
+        {
+            const auto &cmd = mockCallArgs[i];
+            if (cmd.find("state item set") != std::string::npos &&
+                cmd.find("\"runner.min_ports\"") != std::string::npos &&
+                cmd.find("\"2\"") != std::string::npos)
+            {
+                saw_min_ports = true;
+            }
+            if (cmd.find("state item set") != std::string::npos &&
+                cmd.find("\"runner.fallback\"") != std::string::npos &&
+                cmd.find("\"true\"") != std::string::npos)
+            {
+                saw_fallback = true;
+            }
+            if (cmd.find("state item set") != std::string::npos &&
+                cmd.find("\"runner.fallback_timeout\"") != std::string::npos &&
+                cmd.find("\"120\"") != std::string::npos)
+            {
+                saw_timeout = true;
+            }
+            if (cmd.find("state item set") != std::string::npos &&
+                cmd.find("\"runner.fast_rate\"") != std::string::npos &&
+                cmd.find("\"true\"") != std::string::npos)
+            {
+                saw_fast_rate = true;
+            }
+            if (cmd.find("/usr/bin/teamd -r -t PortChannel704") != std::string::npos)
+            {
+                saw_recreate = true;
+            }
+        }
+
+        EXPECT_TRUE(saw_min_ports);
+        EXPECT_TRUE(saw_fallback);
+        EXPECT_TRUE(saw_timeout);
+        EXPECT_TRUE(saw_fast_rate);
+        EXPECT_FALSE(saw_recreate);
+        // isTeamdRunning() probes with kill(pid, 0); no SIGTERM on hot-update success
+        ASSERT_EQ(mockKillCommands.size(), 1);
+        EXPECT_EQ(mockKillCommands.front().second, 0);
+    }
+
+    TEST_F(TeamMgrTest, testFallbackTogglePreservesTimeoutForHotUpdate)
+    {
+        swss::TeamMgr teammgr(m_config_db.get(), m_app_db.get(), m_state_db.get(), cfg_lag_tables);
+        swss::Table cfg_lag_table = swss::Table(m_config_db.get(), CFG_LAG_TABLE_NAME);
+        cfg_lag_table.set("PortChannel806", { { "admin_status", "up" },
+                                            { "mtu", "9100" },
+                                            { "lacp_key", "auto" },
+                                            { "min_links", "1" },
+                                            { "fallback", "false" },
+                                            { "fast_rate", "false" } });
+        teammgr.addExistingData(&cfg_lag_table);
+        teammgr.doTask();
+        ASSERT_NE(mockCallArgs.size(), 0);
+        EXPECT_NE(mockCallArgs.front().find("/usr/bin/teamd -r -t PortChannel806"), std::string::npos);
+
+        size_t calls_after_create = mockCallArgs.size();
+        mockKillCommands.clear();
+
+        cfg_lag_table.set("PortChannel806", { { "admin_status", "up" },
+                                            { "mtu", "9100" },
+                                            { "lacp_key", "auto" },
+                                            { "min_links", "1" },
+                                            { "fallback", "true" },
+                                            { "fallback_timeout", "30" },
+                                            { "fast_rate", "false" } });
+        teammgr.addExistingData(&cfg_lag_table);
+        teammgr.doTask();
+
+        bool saw_timeout_30 = false;
+        for (size_t i = calls_after_create; i < mockCallArgs.size(); i++)
+        {
+            const auto &cmd = mockCallArgs[i];
+            if (cmd.find("state item set") != std::string::npos &&
+                cmd.find("\"runner.fallback_timeout\"") != std::string::npos &&
+                cmd.find("\"30\"") != std::string::npos)
+            {
+                saw_timeout_30 = true;
+            }
+        }
+        EXPECT_TRUE(saw_timeout_30);
+
+        calls_after_create = mockCallArgs.size();
+        mockKillCommands.clear();
+
+        cfg_lag_table.set("PortChannel806", { { "admin_status", "up" },
+                                            { "mtu", "9100" },
+                                            { "lacp_key", "auto" },
+                                            { "min_links", "1" },
+                                            { "fallback", "false" },
+                                            { "fast_rate", "false" } });
+        teammgr.addExistingData(&cfg_lag_table);
+        teammgr.doTask();
+
+        calls_after_create = mockCallArgs.size();
+        mockKillCommands.clear();
+
+        cfg_lag_table.set("PortChannel806", { { "admin_status", "up" },
+                                            { "mtu", "9100" },
+                                            { "lacp_key", "auto" },
+                                            { "min_links", "1" },
+                                            { "fallback", "true" },
+                                            { "fallback_timeout", "90" },
+                                            { "fast_rate", "false" } });
+        teammgr.addExistingData(&cfg_lag_table);
+        teammgr.doTask();
+
+        bool saw_timeout_90 = false;
+        for (size_t i = calls_after_create; i < mockCallArgs.size(); i++)
+        {
+            const auto &cmd = mockCallArgs[i];
+            if (cmd.find("state item set") != std::string::npos &&
+                cmd.find("\"runner.fallback_timeout\"") != std::string::npos &&
+                cmd.find("\"90\"") != std::string::npos)
+            {
+                saw_timeout_90 = true;
+            }
+        }
+        EXPECT_TRUE(saw_timeout_90);
+        // isTeamdRunning() probes only; fallback toggle must not recreate
+        for (const auto &k : mockKillCommands)
+        {
+            EXPECT_EQ(k.second, 0);
+        }
+    }
+
+    TEST_F(TeamMgrTest, testRuntimeRunnerAttrHotUpdateFailureIsRetried)
+    {
+        swss::TeamMgr teammgr(m_config_db.get(), m_app_db.get(), m_state_db.get(), cfg_lag_tables);
+        swss::Table cfg_lag_table = swss::Table(m_config_db.get(), CFG_LAG_TABLE_NAME);
+        cfg_lag_table.set("PortChannel705", { { "admin_status", "up" },
+                                            { "mtu", "9100" },
+                                            { "lacp_key", "auto" },
+                                            { "min_links", "1" } });
+        teammgr.addExistingData(&cfg_lag_table);
+        teammgr.doTask();
+        ASSERT_NE(mockCallArgs.size(), 0);
+        EXPECT_NE(mockCallArgs.front().find("/usr/bin/teamd -r -t PortChannel705"), std::string::npos);
+
+        size_t calls_after_create = mockCallArgs.size();
+        mockKillCommands.clear();
+
+        // "state item set" always fails for PortChannel705 (see cb()), but teamd
+        // is still running, so the update is retried and the LAG is not recreated.
+        cfg_lag_table.set("PortChannel705", { { "admin_status", "up" },
+                                            { "mtu", "9100" },
+                                            { "lacp_key", "auto" },
+                                            { "min_links", "3" } });
+        teammgr.addExistingData(&cfg_lag_table);
+        teammgr.doTask();
+        teammgr.doTask();
+
+        int hot_updates = 0;
+        bool saw_recreate = false;
+        for (size_t i = calls_after_create; i < mockCallArgs.size(); i++)
+        {
+            const auto &cmd = mockCallArgs[i];
+            if (cmd.find("state item set") != std::string::npos &&
+                cmd.find("runner.min_ports") != std::string::npos)
+            {
+                hot_updates++;
+            }
+            if (cmd.find("/usr/bin/teamd -r -t PortChannel705") != std::string::npos)
+            {
+                saw_recreate = true;
+            }
+        }
+
+        // One attempt per doTask(): the task is kept and retried.
+        EXPECT_EQ(hot_updates, 2);
+        EXPECT_FALSE(saw_recreate);
+        // isTeamdRunning() probes only; no SIGTERM / SIGKILL
+        for (const auto &k : mockKillCommands)
+        {
+            EXPECT_EQ(k.second, 0);
+        }
+    }
+
     TEST_F(TeamMgrTest, testActiveModeHotUpdateDoesNotRecreate)
     {
         swss::TeamMgr teammgr(m_config_db.get(), m_app_db.get(), m_state_db.get(), cfg_lag_tables);
@@ -836,6 +1098,145 @@ namespace teammgr_ut
         }
     };
 
+    TEST_F(TeamMgrRunnerUpdateTest, testUpdateAllRunnerAttrsWithoutRecreate)
+    {
+        createLag("PortChannel710", { { "admin_status", "up" },
+                                      { "mtu", "9100" } });
+
+        updateLag("PortChannel710", { { "admin_status", "up" },
+                                      { "mtu", "9100" },
+                                      { "min_links", "2" },
+                                      { "fallback", "true" },
+                                      { "fallback_timeout", "60" },
+                                      { "fast_rate", "true" },
+                                      { "active", "false" } });
+
+        EXPECT_TRUE(findTeamdStartCmd("PortChannel710").empty());
+        std::vector<std::string> expected = {
+            "\"runner.active\" \"false\"",
+            "\"runner.min_ports\" \"2\"",
+            "\"runner.fallback\" \"true\"",
+            "\"runner.fallback_timeout\" \"60\"",
+            "\"runner.fast_rate\" \"true\"",
+        };
+        EXPECT_EQ(findRunnerSetCmds("PortChannel710"), expected);
+    }
+
+    TEST_F(TeamMgrRunnerUpdateTest, testUnchangedRunnerAttrsAreNotReapplied)
+    {
+        std::vector<swss::FieldValueTuple> fvs = { { "admin_status", "up" },
+                                                   { "mtu", "9100" },
+                                                   { "min_links", "2" },
+                                                   { "fallback", "true" },
+                                                   { "fast_rate", "true" },
+                                                   { "active", "false" } };
+        createLag("PortChannel711", fvs);
+
+        fvs[1] = { "mtu", "1500" };
+        updateLag("PortChannel711", fvs);
+
+        EXPECT_TRUE(findTeamdStartCmd("PortChannel711").empty());
+        EXPECT_TRUE(findRunnerSetCmds("PortChannel711").empty());
+    }
+
+    TEST_F(TeamMgrRunnerUpdateTest, testRemovedRunnerAttrsRestoreDefaults)
+    {
+        createLag("PortChannel712", { { "admin_status", "up" },
+                                      { "mtu", "9100" },
+                                      { "min_links", "2" },
+                                      { "fallback", "true" },
+                                      { "fallback_timeout", "60" },
+                                      { "fast_rate", "true" },
+                                      { "active", "false" } });
+
+        updateLag("PortChannel712", { { "admin_status", "up" },
+                                      { "mtu", "9100" } });
+
+        std::vector<std::string> expected = {
+            "\"runner.active\" \"true\"",
+            "\"runner.min_ports\" \"1\"",
+            "\"runner.fallback\" \"false\"",
+            "\"runner.fast_rate\" \"false\"",
+        };
+        EXPECT_EQ(findRunnerSetCmds("PortChannel712"), expected);
+    }
+
+    TEST_F(TeamMgrRunnerUpdateTest, testFallbackTimeoutUpdates)
+    {
+        createLag("PortChannel713", { { "admin_status", "up" },
+                                      { "mtu", "9100" } });
+
+        // Enabling fallback without a timeout applies the default timeout.
+        updateLag("PortChannel713", { { "admin_status", "up" },
+                                      { "mtu", "9100" },
+                                      { "fallback", "true" } });
+        std::vector<std::string> expected = {
+            "\"runner.fallback\" \"true\"",
+            "\"runner.fallback_timeout\" \"90\"",
+        };
+        EXPECT_EQ(findRunnerSetCmds("PortChannel713"), expected);
+
+        // Changing only the timeout leaves fallback untouched.
+        mockCallArgs.clear();
+        updateLag("PortChannel713", { { "admin_status", "up" },
+                                      { "mtu", "9100" },
+                                      { "fallback", "true" },
+                                      { "fallback_timeout", "30" } });
+        expected = { "\"runner.fallback_timeout\" \"30\"" };
+        EXPECT_EQ(findRunnerSetCmds("PortChannel713"), expected);
+
+        // Removing the timeout restores the default.
+        mockCallArgs.clear();
+        updateLag("PortChannel713", { { "admin_status", "up" },
+                                      { "mtu", "9100" },
+                                      { "fallback", "true" } });
+        expected = { "\"runner.fallback_timeout\" \"90\"" };
+        EXPECT_EQ(findRunnerSetCmds("PortChannel713"), expected);
+
+        // Setting the default explicitly is not a change.
+        mockCallArgs.clear();
+        updateLag("PortChannel713", { { "admin_status", "up" },
+                                      { "mtu", "9100" },
+                                      { "fallback", "true" },
+                                      { "fallback_timeout", "90" } });
+        EXPECT_TRUE(findRunnerSetCmds("PortChannel713").empty());
+    }
+
+    TEST_F(TeamMgrRunnerUpdateTest, testFallbackTimeoutRetainedWhileFallbackDisabled)
+    {
+        createLag("PortChannel716", { { "admin_status", "up" },
+                                      { "mtu", "9100" },
+                                      { "fallback", "true" },
+                                      { "fallback_timeout", "30" } });
+
+        updateLag("PortChannel716", { { "admin_status", "up" },
+                                      { "mtu", "9100" },
+                                      { "fallback", "false" },
+                                      { "fallback_timeout", "30" } });
+        std::vector<std::string> expected = { "\"runner.fallback\" \"false\"" };
+        EXPECT_EQ(findRunnerSetCmds("PortChannel716"), expected);
+
+        // Changing the timeout while fallback is off only takes effect later.
+        mockCallArgs.clear();
+        updateLag("PortChannel716", { { "admin_status", "up" },
+                                      { "mtu", "9100" },
+                                      { "fallback", "false" },
+                                      { "fallback_timeout", "45" } });
+        EXPECT_TRUE(findRunnerSetCmds("PortChannel716").empty());
+
+        mockCallArgs.clear();
+        updateLag("PortChannel716", { { "admin_status", "up" },
+                                      { "mtu", "9100" },
+                                      { "fallback", "true" },
+                                      { "fallback_timeout", "45" } });
+        expected = {
+            "\"runner.fallback\" \"true\"",
+            "\"runner.fallback_timeout\" \"45\"",
+        };
+        EXPECT_EQ(findRunnerSetCmds("PortChannel716"), expected);
+        EXPECT_TRUE(findTeamdStartCmd("PortChannel716").empty());
+    }
+
     TEST_F(TeamMgrRunnerUpdateTest, testFailedActiveUpdateIsRetried)
     {
         createLag("PortChannel714", { { "admin_status", "up" },
@@ -858,6 +1259,42 @@ namespace teammgr_ut
         mockCallArgs.clear();
         m_teammgr->doTask();
         EXPECT_TRUE(findRunnerSetCmds("PortChannel714").empty());
+    }
+
+    TEST_F(TeamMgrRunnerUpdateTest, testRetryOnlySendsOptionsNotYetApplied)
+    {
+        createLag("PortChannel717", { { "admin_status", "up" },
+                                      { "mtu", "9100" } });
+
+        mock_teamdctl_fail_item = "runner.fallback\"";
+        updateLag("PortChannel717", { { "admin_status", "up" },
+                                      { "mtu", "9100" },
+                                      { "min_links", "2" },
+                                      { "fallback", "true" },
+                                      { "fallback_timeout", "60" },
+                                      { "fast_rate", "true" } });
+        // min_ports was applied, runner.fallback failed, nothing after it was sent
+        std::vector<std::string> expected = {
+            "\"runner.min_ports\" \"2\"",
+            "\"runner.fallback\" \"true\"",
+        };
+        EXPECT_EQ(findRunnerSetCmds("PortChannel717"), expected);
+        EXPECT_TRUE(findTeamdStartCmd("PortChannel717").empty());
+
+        mock_teamdctl_fail_item.clear();
+        mockCallArgs.clear();
+        m_teammgr->doTask();
+        expected = {
+            "\"runner.fallback\" \"true\"",
+            "\"runner.fallback_timeout\" \"60\"",
+            "\"runner.fast_rate\" \"true\"",
+        };
+        EXPECT_EQ(findRunnerSetCmds("PortChannel717"), expected);
+        EXPECT_TRUE(findTeamdStartCmd("PortChannel717").empty());
+
+        mockCallArgs.clear();
+        m_teammgr->doTask();
+        EXPECT_TRUE(findRunnerSetCmds("PortChannel717").empty());
     }
 
     TEST_F(TeamMgrRunnerUpdateTest, testFailedRecreateReaddsMembersOnRetry)
