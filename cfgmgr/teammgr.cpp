@@ -18,7 +18,9 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <sys/types.h>
+#include <errno.h>
 #include <signal.h>
+#include <unistd.h>
 #include <netlink/route/link.h>
 
 
@@ -249,16 +251,23 @@ void TeamMgr::doLagTask(Consumer &consumer)
             bool fallback = false;
             int fallback_timeout = 0;
             bool fast_rate = false;
+            bool active = true;
             string admin_status = DEFAULT_ADMIN_STATUS_STR;
             string mtu = DEFAULT_MTU_STR;
             string learn_mode;
             string tpid;
             string sys_mac;
 
-            for (auto i : kfvFieldsValues(t))
+            // Use the current CONFIG_DB entry so that a field removed while
+            // this task was queued falls back to its default.
+            vector<FieldValueTuple> fvs;
+            if (!m_cfgLagTable.get(alias, fvs))
             {
-                // min_links and fallback attributes cannot be changed
-                // after the LAG is created.
+                fvs = kfvFieldsValues(t);
+            }
+
+            for (auto i : fvs)
+            {
                 if (fvField(i) == "min_links")
                 {
                     min_links = stoi(fvValue(i));
@@ -303,6 +312,12 @@ void TeamMgr::doLagTask(Consumer &consumer)
                     SWSS_LOG_INFO("Get fast_rate `%s`",
                                   fast_rate ? "true" : "false");
                 }
+                else if (fvField(i) == "active")
+                {
+                    active = fvValue(i) == "true";
+                    SWSS_LOG_INFO("Get active `%s`",
+                                  active ? "true" : "false");
+                }
                 else if (fvField(i) == "system_mac")
                 {
                     sys_mac = fvValue(i);
@@ -310,9 +325,13 @@ void TeamMgr::doLagTask(Consumer &consumer)
                 }
             }
 
+            LagRunnerAttrs runner_attrs;
+            runner_attrs.active = active;
+            bool need_recreate = false;
+
             if (m_lagList.find(alias) == m_lagList.end())
             {
-                if (addLag(alias, min_links, fallback, fast_rate, fallback_timeout) == task_need_retry)
+                if (addLag(alias, min_links, fallback, fast_rate, fallback_timeout, active) == task_need_retry)
                 {
                     // If LAG creation fails, we need to clean up any potentially orphaned teamd processes
                     removeLag(alias);
@@ -321,10 +340,80 @@ void TeamMgr::doLagTask(Consumer &consumer)
                 }
 
                 m_lagList.insert(alias);
+                m_lagRunnerAttrs[alias] = runner_attrs;
+
+                if (m_lagRecreatePending.erase(alias))
+                {
+                    resyncLagMembers(alias);
+                }
+            }
+            else
+            {
+                // Force recreate only when teamd is gone and the netdev is gone.
+                // A missing pid with a live device is treated as still present.
+                if (!isTeamdRunning(alias))
+                {
+                    stringstream show_cmd;
+                    string show_res;
+                    show_cmd << IP_CMD << " link show " << shellquote(alias);
+                    if (exec(show_cmd.str(), show_res) != 0)
+                    {
+                        SWSS_LOG_WARN("teamd for %s is not running, recreating LAG",
+                                alias.c_str());
+                        need_recreate = true;
+                    }
+                }
+
+                const LagRunnerAttrs &cur = m_lagRunnerAttrs[alias];
+                bool runner_changed = cur.active != runner_attrs.active;
+
+                if (!need_recreate && runner_changed)
+                {
+                    // A failed update is retried. The LAG is only recreated
+                    // when teamd is gone (checked above); a recreate starts
+                    // teamd with the new values, and teamdctl cannot reach a
+                    // teamd that is gone.
+                    if (!setLagRunnerAttrs(alias, runner_attrs))
+                    {
+                        SWSS_LOG_ERROR("Failed to hot-update runner attrs on %s, will retry",
+                                alias.c_str());
+                        it++;
+                        continue;
+                    }
+                }
+
+                if (need_recreate)
+                {
+                    removeLag(alias);
+                    m_lagList.erase(alias);
+                    m_lagRunnerAttrs.erase(alias);
+                    if (addLag(alias, min_links, fallback, fast_rate, fallback_timeout, active) == task_need_retry)
+                    {
+                        // The next SET goes through the create path, which
+                        // re-adds the members.
+                        removeLag(alias);
+                        m_lagRecreatePending.insert(alias);
+                        it++;
+                        continue;
+                    }
+                    m_lagList.insert(alias);
+                    m_lagRunnerAttrs[alias] = runner_attrs;
+                    resyncLagMembers(alias);
+                }
             }
 
-            setLagAdminStatus(alias, admin_status);
-            setLagMtu(alias, mtu);
+            // Do not throw on transient "device does not exist" after recreate;
+            // retry the SET until the team netdev is ready.
+            if (!setLagAdminStatus(alias, admin_status))
+            {
+                it++;
+                continue;
+            }
+            if (!setLagMtu(alias, mtu))
+            {
+                it++;
+                continue;
+            }
             if (!learn_mode.empty())
             {
                 setLagLearnMode(alias, learn_mode);
@@ -353,7 +442,9 @@ void TeamMgr::doLagTask(Consumer &consumer)
             {
                 removeLag(alias);
                 m_lagList.erase(alias);
+                m_lagRunnerAttrs.erase(alias);
             }
+            m_lagRecreatePending.erase(alias);
         }
 
         it = consumer.m_toSync.erase(it);
@@ -436,6 +527,24 @@ bool TeamMgr::isPortEnslaved(const string &port)
     return lstat(path.c_str(), &buf) == 0;
 }
 
+bool TeamMgr::isLagMemberInTeamd(const string &lag, const string &member)
+{
+    SWSS_LOG_ENTER();
+
+    stringstream cmd;
+    string res;
+
+    cmd << TEAMDCTL_CMD << " " << shellquote(lag) << " state dump";
+    if (exec(cmd.str(), res) != 0)
+    {
+        SWSS_LOG_INFO("Failed to get teamd state for %s: %s", lag.c_str(), res.c_str());
+        return false;
+    }
+
+    const string needle = "\"" + member + "\"";
+    return res.find(needle) != string::npos;
+}
+
 bool TeamMgr::findPortMaster(string &master, const string &port)
 {
     SWSS_LOG_ENTER();
@@ -513,7 +622,12 @@ bool TeamMgr::setLagAdminStatus(const string &alias, const string &admin_status)
 
     // ip link set dev <port_channel_name> [up|down]
     cmd << IP_CMD << " link set dev " << shellquote(alias) << " " << shellquote(admin_status);
-    EXEC_WITH_ERROR_THROW(cmd.str(), res);
+    if (exec(cmd.str(), res) != 0)
+    {
+        SWSS_LOG_INFO("Failed to set port channel %s admin status to %s: %s",
+                alias.c_str(), admin_status.c_str(), res.c_str());
+        return false;
+    }
 
     SWSS_LOG_NOTICE("Set port channel %s admin status to %s",
             alias.c_str(), admin_status.c_str());
@@ -530,7 +644,12 @@ bool TeamMgr::setLagMtu(const string &alias, const string &mtu)
 
     // ip link set dev <port_channel_name> mtu <mtu_value>
     cmd << IP_CMD << " link set dev " << shellquote(alias) << " mtu " << shellquote(mtu);
-    EXEC_WITH_ERROR_THROW(cmd.str(), res);
+    if (exec(cmd.str(), res) != 0)
+    {
+        SWSS_LOG_INFO("Failed to set port channel %s mtu to %s: %s",
+                alias.c_str(), mtu.c_str(), res.c_str());
+        return false;
+    }
 
     vector<FieldValueTuple> fvs;
     FieldValueTuple fv("mtu", mtu);
@@ -568,6 +687,50 @@ bool TeamMgr::setLagTpid(const string &alias, const string &tpid)
     m_appLagTable.set(alias, fvs);
 
     SWSS_LOG_NOTICE("Set port channel %s TPID to %s", alias.c_str(), tpid.c_str());
+
+    return true;
+}
+
+bool TeamMgr::setLagRunnerAttr(const string &alias, const string &item_path,
+                               const string &value)
+{
+    SWSS_LOG_ENTER();
+
+    stringstream cmd;
+    string res;
+
+    // teamdctl <lag> state item set <path> <value>
+    cmd << TEAMDCTL_CMD << " " << shellquote(alias)
+        << " state item set " << shellquote(item_path) << " " << shellquote(value);
+
+    if (exec(cmd.str(), res) != 0)
+    {
+        SWSS_LOG_ERROR("Failed to set %s=%s on port channel %s: %s",
+                item_path.c_str(), value.c_str(), alias.c_str(), res.c_str());
+        return false;
+    }
+
+    SWSS_LOG_NOTICE("Set %s=%s on port channel %s",
+            item_path.c_str(), value.c_str(), alias.c_str());
+    return true;
+}
+
+bool TeamMgr::setLagRunnerAttrs(const string &alias, const LagRunnerAttrs &attrs)
+{
+    SWSS_LOG_ENTER();
+
+    // Update the cache after each option, so that a retry after a failure
+    // only sends the options that were not applied yet.
+    LagRunnerAttrs &cur = m_lagRunnerAttrs[alias];
+
+    if (attrs.active != cur.active)
+    {
+        if (!setLagRunnerAttr(alias, "runner.active", attrs.active ? "true" : "false"))
+        {
+            return false;
+        }
+        cur.active = attrs.active;
+    }
 
     return true;
 }
@@ -696,7 +859,7 @@ bool TeamMgr::setLagSysmac(const string &alias, string &sys_mac)
     return true;
 }
 
-task_process_status TeamMgr::addLag(const string &alias, int min_links, bool fallback, bool fast_rate, int fallback_timeout)
+task_process_status TeamMgr::addLag(const string &alias, int min_links, bool fallback, bool fast_rate, int fallback_timeout, bool active)
 {
     SWSS_LOG_ENTER();
 
@@ -740,7 +903,7 @@ task_process_status TeamMgr::addLag(const string &alias, int min_links, bool fal
     conf << "'{\"device\":\"" << alias << "\","
          << "\"hwaddr\":\"" << mac_boot.to_string() << "\","
          << "\"runner\":{"
-         << "\"active\":true,"
+         << "\"active\":" << (active ? "true" : "false") << ","
          << "\"name\":\"lacp\"";
 
     if (min_links != 0)
@@ -784,36 +947,128 @@ task_process_status TeamMgr::addLag(const string &alias, int min_links, bool fal
         return task_need_retry;
     }
 
-    SWSS_LOG_NOTICE("Start port channel %s with teamd", alias.c_str());
+    // teamd -d returns as soon as the daemon forks; wait until the netdev
+    // exists so setLagAdminStatus/setLagMtu do not race with device creation.
+    for (int attempt = 0; attempt < 100; attempt++)
+    {
+        stringstream show_cmd;
+        string show_res;
+        show_cmd << IP_CMD << " link show " << shellquote(alias);
+        if (exec(show_cmd.str(), show_res) == 0)
+        {
+            SWSS_LOG_NOTICE("Start port channel %s with teamd", alias.c_str());
+            return task_success;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
 
-    return task_success;
+    SWSS_LOG_INFO("Port channel %s teamd started but device not ready, retry...",
+            alias.c_str());
+    return task_need_retry;
+}
+
+bool TeamMgr::isTeamdRunning(const string &alias)
+{
+    SWSS_LOG_ENTER();
+
+    pid_t pid;
+    ifstream pidfile("/var/run/teamd/" + alias + ".pid");
+    if (!pidfile.is_open())
+    {
+        return false;
+    }
+
+    pidfile >> pid;
+    if (pid <= 0)
+    {
+        return false;
+    }
+
+    return kill(pid, 0) == 0;
 }
 
 bool TeamMgr::removeLag(const string &alias)
 {
     SWSS_LOG_ENTER();
 
-    pid_t pid;
+    pid_t pid = 0;
+    bool have_pid = false;
 
     {
         ifstream pidfile("/var/run/teamd/" + alias + ".pid");
         if (pidfile.is_open())
         {
             pidfile >> pid;
+            have_pid = (pid > 0);
             SWSS_LOG_INFO("Read port channel %s pid %d", alias.c_str(), pid);
         }
         else
         {
             SWSS_LOG_NOTICE("Failed to remove non-existent port channel %s pid...", alias.c_str());
-            return false;
         }
     }
 
-    if (kill(pid, SIGTERM))
+    if (have_pid)
     {
-        SWSS_LOG_ERROR("Failed to send SIGTERM to port channel %s pid %d: %s", alias.c_str(), pid, strerror(errno));
-        return false;
+        if (kill(pid, SIGTERM) && errno != ESRCH)
+        {
+            SWSS_LOG_ERROR("Failed to send SIGTERM to port channel %s pid %d: %s",
+                    alias.c_str(), pid, strerror(errno));
+            return false;
+        }
+
+        // Wait for teamd to exit; escalate to SIGKILL on timeout so teammgrd
+        // cannot block forever with STATE already cleared by RTM_DELLINK.
+        const int max_wait_ms = 2000;
+        int waited_ms = 0;
+        while (kill(pid, 0) == 0)
+        {
+            if (waited_ms >= max_wait_ms)
+            {
+                SWSS_LOG_WARN("Port channel %s pid %d did not exit after SIGTERM, sending SIGKILL",
+                        alias.c_str(), pid);
+                kill(pid, SIGKILL);
+                waited_ms = 0;
+                while (kill(pid, 0) == 0 && waited_ms < max_wait_ms)
+                {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                    waited_ms += 10;
+                }
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            waited_ms += 10;
+        }
     }
+
+    const string pid_path = "/var/run/teamd/" + alias + ".pid";
+    if (unlink(pid_path.c_str()) && errno != ENOENT)
+    {
+        SWSS_LOG_WARN("Failed to remove pid file %s: %s",
+                pid_path.c_str(), strerror(errno));
+    }
+
+    // Detach any members still enslaved to this LAG before deleting the device.
+    vector<string> keys;
+    m_cfgLagMemberTable.getKeys(keys);
+    for (const auto &key : keys)
+    {
+        auto tokens = tokenize(key, config_db_key_delimiter);
+        if (tokens.size() < 2 || tokens[0] != alias)
+        {
+            continue;
+        }
+        stringstream detach_cmd;
+        string detach_res;
+        detach_cmd << IP_CMD << " link set dev " << shellquote(tokens[1]) << " nomaster";
+        exec(detach_cmd.str(), detach_res);
+    }
+
+    // Ensure leftover team netdev cannot block the next "teamd -r".
+    stringstream cmd;
+    string res;
+    cmd << IP_CMD << " link delete " << shellquote(alias);
+    exec(cmd.str(), res);
 
     SWSS_LOG_NOTICE("Stop port channel %s", alias.c_str());
 
@@ -827,6 +1082,34 @@ bool TeamMgr::removeLag(const string &alias)
 //                  We are adding 1 at the beginning to avoid LACP key collisions between similar LACP keys e.g. PortChannel10 and PortChannel010.
 //      2. n -      LACP key will be n.
 //      3. "" -     LACP key will be 0 - exists for backward compatibility.
+void TeamMgr::resyncLagMembers(const string &alias)
+{
+    SWSS_LOG_ENTER();
+
+    vector<string> keys;
+    m_cfgLagMemberTable.getKeys(keys);
+
+    for (const auto &key : keys)
+    {
+        auto tokens = tokenize(key, config_db_key_delimiter);
+        if (tokens.size() < 2 || tokens[0] != alias)
+        {
+            continue;
+        }
+
+        const string &member = tokens[1];
+        for (int attempt = 0; attempt < 100; attempt++)
+        {
+            task_process_status rc = addLagMember(alias, member);
+            if (rc != task_need_retry)
+            {
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+    }
+}
+
 uint16_t TeamMgr::generateLacpKey(const string& lag)
 {
     vector <FieldValueTuple> fvs;
@@ -884,11 +1167,26 @@ task_process_status TeamMgr::addLagMember(const string &lag, const string &membe
 	return task_ignore;
     }
 
-    // If port is already enslaved, ignore this operation
+    // If port is already enslaved and teamd knows about it, ignore this operation
     // TODO: check the current master if it is the same as to be configured
-    if (isPortEnslaved(member))
+    if (isPortEnslaved(member) && isLagMemberInTeamd(lag, member))
     {
         return task_ignore;
+    }
+
+    if (isPortEnslaved(member))
+    {
+        SWSS_LOG_NOTICE("Port %s is kernel-enslaved to %s but missing from teamd, detaching before re-add",
+                member.c_str(), lag.c_str());
+        stringstream detach_cmd;
+        string detach_res;
+        detach_cmd << IP_CMD << " link set dev " << shellquote(member) << " nomaster";
+        if (exec(detach_cmd.str(), detach_res) != 0)
+        {
+            SWSS_LOG_INFO("Failed to detach %s from master, retry... (%s)",
+                    member.c_str(), detach_res.c_str());
+            return task_need_retry;
+        }
     }
 
     uint16_t keyId = generateLacpKey(lag);
@@ -914,16 +1212,17 @@ task_process_status TeamMgr::addLagMember(const string &lag, const string &membe
         // member port while adding this port into the port channel. This piece
         // of code will check if the port is set to admin status up. If yes,
         // it will retry to add the port into the port channel.
-        if (checkPortIffUp(member))
+        const bool lag_not_ready = (res.find("does not exist") != string::npos);
+        if (lag_not_ready || checkPortIffUp(member))
         {
-            SWSS_LOG_INFO("Failed to add %s to port channel %s, retry...",
-                    member.c_str(), lag.c_str());
+            SWSS_LOG_INFO("Failed to add %s to port channel %s, retry... (%s)",
+                    member.c_str(), lag.c_str(), res.c_str());
             return task_need_retry;
         }
         else
         {
-            SWSS_LOG_ERROR("Failed to add %s to port channel %s",
-                    member.c_str(), lag.c_str());
+            SWSS_LOG_ERROR("Failed to add %s to port channel %s: %s",
+                    member.c_str(), lag.c_str(), res.c_str());
             return task_failed;
         }
     }

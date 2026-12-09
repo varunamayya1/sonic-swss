@@ -2,16 +2,39 @@
 #include "../mock_table.h"
 #include "teammgr.h"
 #include <dlfcn.h>
+#include <map>
 #include <net/if.h>
 #include <netlink/addr.h>
 #include <netlink/netlink.h>
 #include <netlink/route/link.h>
 #include <netlink/socket.h>
+#include <set>
+#include <unistd.h>
 
 extern int (*callback)(const std::string &cmd, std::string &stdout);
 extern std::vector<std::string> mockCallArgs;
 static std::vector< std::pair<pid_t, int> > mockKillCommands;
-static std::map<std::string, std::FILE*> pidFiles;
+/* In-memory pid file contents. Each fopen gets a fresh tmpfile copy so
+ * ifstream fclose cannot invalidate later opens (unlike a cached FILE*). */
+static std::map<std::string, std::string> pidFileContents;
+static std::set<std::string> missingPidFiles;
+static std::set<pid_t> mockAlivePids;
+static std::set<std::string> mockMissingLinks;
+
+static void writeMockPidFile(const std::string &alias, pid_t pid)
+{
+    const std::string path = "/var/run/teamd/" + alias + ".pid";
+    missingPidFiles.erase(path);
+    pidFileContents[path] = std::to_string(pid);
+    mockAlivePids.insert(pid);
+}
+
+static void markMockPidMissing(const std::string &alias)
+{
+    const std::string path = "/var/run/teamd/" + alias + ".pid";
+    pidFileContents.erase(path);
+    missingPidFiles.insert(path);
+}
 
 static int (*callback_kill)(pid_t pid, int sig) = NULL;
 static std::pair<bool, FILE*> (*callback_fopen)(const char *pathname, const char *mode) = NULL;
@@ -23,6 +46,9 @@ static int mock_rtnl_link_get_kernel_result = 0;
 static int mock_rtnl_link_change_result = 0;
 static std::string mock_if_nametoindex_name;
 static std::vector<std::string> mock_kernel_mac_updates;
+static bool mock_teamdctl_state_set_fail = false;
+static bool mock_teamd_start_fail = false;
+static std::string mock_teamdctl_fail_item;
 
 extern "C" {
 
@@ -114,13 +140,18 @@ static int cb_kill(pid_t pid, int sig)
     mockKillCommands.push_back(std::make_pair(pid, sig));
     if (!sig)
     {
+        if (mockAlivePids.find(pid) != mockAlivePids.end())
+        {
+            return 0;
+        }
         errno = ESRCH;
         return -1;
     }
-    else
+    if (sig == SIGTERM || sig == SIGKILL)
     {
-        return 0;
+        mockAlivePids.erase(pid);
     }
+    return 0;
 }
 
 int kill(pid_t pid, int sig)
@@ -136,19 +167,38 @@ int kill(pid_t pid, int sig)
 
 static std::pair<bool, FILE*> cb_fopen(const char *pathname, const char *mode)
 {
-    auto pidFileSearch = pidFiles.find(pathname);
-    if (pidFileSearch != pidFiles.end())
+    if (missingPidFiles.find(pathname) != missingPidFiles.end())
     {
-        if (!pidFileSearch->second)
+        errno = ENOENT;
+        return std::make_pair(true, (FILE*)NULL);
+    }
+    auto it = pidFileContents.find(pathname);
+    if (it != pidFileContents.end())
+    {
+        FILE *pidFile = std::tmpfile();
+        if (!pidFile)
         {
             errno = ENOENT;
+            return std::make_pair(true, (FILE*)NULL);
         }
-        return std::make_pair(true, pidFileSearch->second);
+        std::fputs(it->second.c_str(), pidFile);
+        std::rewind(pidFile);
+        return std::make_pair(true, pidFile);
     }
-    else
+    return std::make_pair(false, (FILE*)NULL);
+}
+
+int unlink(const char *pathname)
+{
+    if (missingPidFiles.find(pathname) != missingPidFiles.end() ||
+        pidFileContents.find(pathname) != pidFileContents.end())
     {
-        return std::make_pair(false, (FILE*)NULL);
+        pidFileContents.erase(pathname);
+        return 0;
     }
+    int (*realfunc)(const char *) =
+        (int (*)(const char *))(dlsym(RTLD_NEXT, "unlink"));
+    return realfunc(pathname);
 }
 
 // On 32-bit architectures, if 64-bit file offsets/support for large files is
@@ -189,32 +239,83 @@ FILE* fopen64(const char *pathname, const char *mode)
 int cb(const std::string &cmd, std::string &stdout)
 {
     mockCallArgs.push_back(cmd);
+    if (mock_teamdctl_state_set_fail && cmd.find(" state item set ") != std::string::npos)
+    {
+        return 1;
+    }
+    if (!mock_teamdctl_fail_item.empty() &&
+        cmd.find(" state item set ") != std::string::npos &&
+        cmd.find(mock_teamdctl_fail_item) != std::string::npos)
+    {
+        return 1;
+    }
+    if (mock_teamd_start_fail && cmd.find("/usr/bin/teamd -r -t ") != std::string::npos)
+    {
+        return 1;
+    }
+    if (cmd.find("state item set") != std::string::npos &&
+        cmd.find("PortChannel705") != std::string::npos)
+    {
+        return 1;
+    }
+    for (const auto &link : mockMissingLinks)
+    {
+        if (cmd.find(link) != std::string::npos &&
+            (cmd.find("link show") != std::string::npos ||
+             cmd.find("state item set") != std::string::npos))
+        {
+            return 1;
+        }
+    }
+    if (cmd.find("/usr/bin/teamd -r -t PortChannel808") != std::string::npos)
+    {
+        mockMissingLinks.erase("PortChannel808");
+        writeMockPidFile("PortChannel808", 7781);
+        return 0;
+    }
     if (cmd.find("/usr/bin/teamd -r -t PortChannel382") != std::string::npos)
     {
-        mkdir("/var/run/teamd", 0755);
-        std::FILE* pidFile = std::tmpfile();
-        std::fputs("1234", pidFile);
-        std::rewind(pidFile);
-        pidFiles["/var/run/teamd/PortChannel382.pid"] = pidFile;
+        writeMockPidFile("PortChannel382", 1234);
         return 1;
     }
     else if (cmd.find("/usr/bin/teamd -r -t PortChannel812") != std::string::npos)
     {
-        pidFiles["/var/run/teamd/PortChannel812.pid"] = NULL;
+        markMockPidMissing("PortChannel812");
         return 1;
     }
     else if (cmd.find("/usr/bin/teamd -r -t PortChannel495") != std::string::npos)
     {
-        mkdir("/var/run/teamd", 0755);
-        std::FILE* pidFile = std::tmpfile();
-        std::fputs("5678", pidFile);
-        std::rewind(pidFile);
-        pidFiles["/var/run/teamd/PortChannel495.pid"] = pidFile;
+        writeMockPidFile("PortChannel495", 5678);
         return 0;
     }
     else if (cmd.find("/usr/bin/teamd -r -t PortChannel198") != std::string::npos)
     {
-        pidFiles["/var/run/teamd/PortChannel198.pid"] = NULL;
+        markMockPidMissing("PortChannel198");
+    }
+    else if (cmd.find("/usr/bin/teamd -r -t PortChannel704") != std::string::npos ||
+             cmd.find("/usr/bin/teamd -r -t PortChannel705") != std::string::npos ||
+             cmd.find("/usr/bin/teamd -r -t PortChannel806") != std::string::npos ||
+             cmd.find("/usr/bin/teamd -r -t PortChannel807") != std::string::npos)
+    {
+        std::string alias = "PortChannel704";
+        pid_t pid = 7777;
+        if (cmd.find("PortChannel705") != std::string::npos)
+        {
+            alias = "PortChannel705";
+            pid = 7778;
+        }
+        else if (cmd.find("PortChannel806") != std::string::npos)
+        {
+            alias = "PortChannel806";
+            pid = 7779;
+        }
+        else if (cmd.find("PortChannel807") != std::string::npos)
+        {
+            alias = "PortChannel807";
+            pid = 7780;
+        }
+        writeMockPidFile(alias, pid);
+        return 0;
     }
     else
     {
@@ -222,7 +323,7 @@ int cb(const std::string &cmd, std::string &stdout)
         {
             if (cmd.find(std::string("/usr/bin/teamd -r -t PortChannel") + std::to_string(i)) != std::string::npos)
             {
-                pidFiles[std::string("/var/run/teamd/PortChannel") + std::to_string(i) + std::string(".pid")] = NULL;
+                markMockPidMissing(std::string("PortChannel") + std::to_string(i));
             }
         }
     }
@@ -263,7 +364,10 @@ namespace teammgr_ut
             cfg_lag_tables = tables;
             mockCallArgs.clear();
             mockKillCommands.clear();
-            pidFiles.clear();
+            mockAlivePids.clear();
+            mockMissingLinks.clear();
+            missingPidFiles.clear();
+            pidFileContents.clear();
             mock_nl_socket_alloc_fail = false;
             mock_nl_connect_result = 0;
             mock_rtnl_link_alloc_fail = false;
@@ -272,6 +376,9 @@ namespace teammgr_ut
             mock_rtnl_link_change_result = 0;
             mock_if_nametoindex_name.clear();
             mock_kernel_mac_updates.clear();
+            mock_teamdctl_state_set_fail = false;
+            mock_teamd_start_fail = false;
+            mock_teamdctl_fail_item.clear();
             callback = cb;
             callback_kill = cb_kill;
             callback_fopen = cb_fopen;
@@ -297,10 +404,13 @@ namespace teammgr_ut
         teammgr.doTask();
         ASSERT_NE(mockCallArgs.size(), 0);
         EXPECT_NE(mockCallArgs.front().find("/usr/bin/teamd -r -t PortChannel382"), std::string::npos);
-        EXPECT_EQ(mockCallArgs.size(), 1);
-        EXPECT_EQ(mockKillCommands.size(), 1);
+        EXPECT_EQ(mockCallArgs.size(), 2);
+        EXPECT_NE(mockCallArgs.back().find("link delete"), std::string::npos);
+        EXPECT_EQ(mockKillCommands.size(), 2);
         EXPECT_EQ(mockKillCommands.front().first, 1234);
         EXPECT_EQ(mockKillCommands.front().second, SIGTERM);
+        EXPECT_EQ(mockKillCommands.back().first, 1234);
+        EXPECT_EQ(mockKillCommands.back().second, 0);
     }
 
     TEST_F(TeamMgrTest, testProcessPidFileMissingAfterAddLagFailure)
@@ -316,7 +426,8 @@ namespace teammgr_ut
         teammgr.doTask();
         ASSERT_NE(mockCallArgs.size(), 0);
         EXPECT_NE(mockCallArgs.front().find("/usr/bin/teamd -r -t PortChannel812"), std::string::npos);
-        EXPECT_EQ(mockCallArgs.size(), 1);
+        EXPECT_EQ(mockCallArgs.size(), 2);
+        EXPECT_NE(mockCallArgs.back().find("link delete"), std::string::npos);
         EXPECT_EQ(mockKillCommands.size(), 0);
     }
 
@@ -330,7 +441,8 @@ namespace teammgr_ut
                                             { "min_links", "2" } });
         teammgr.addExistingData(&cfg_lag_table);
         teammgr.doTask();
-        ASSERT_EQ(mockCallArgs.size(), 3);
+        // teamd + ip link show (ready wait) + admin + mtu
+        ASSERT_EQ(mockCallArgs.size(), 4);
         ASSERT_NE(mockCallArgs.front().find("/usr/bin/teamd -r -t PortChannel495"), std::string::npos);
         teammgr.cleanTeamProcesses();
         EXPECT_EQ(mockKillCommands.size(), 2);
@@ -351,9 +463,108 @@ namespace teammgr_ut
         teammgr.doTask();
         ASSERT_NE(mockCallArgs.size(), 0);
         EXPECT_NE(mockCallArgs.front().find("/usr/bin/teamd -r -t PortChannel198"), std::string::npos);
-        EXPECT_EQ(mockCallArgs.size(), 3);
+        // teamd + ip link show (ready wait) + admin + mtu
+        EXPECT_EQ(mockCallArgs.size(), 4);
         teammgr.cleanTeamProcesses();
         EXPECT_EQ(mockKillCommands.size(), 0);
+    }
+
+    TEST_F(TeamMgrTest, testActiveModeHotUpdateDoesNotRecreate)
+    {
+        swss::TeamMgr teammgr(m_config_db.get(), m_app_db.get(), m_state_db.get(), cfg_lag_tables);
+        swss::Table cfg_lag_table = swss::Table(m_config_db.get(), CFG_LAG_TABLE_NAME);
+        cfg_lag_table.set("PortChannel807", { { "admin_status", "up" },
+                                            { "mtu", "9100" },
+                                            { "lacp_key", "auto" },
+                                            { "min_links", "1" },
+                                            { "active", "true" } });
+        teammgr.addExistingData(&cfg_lag_table);
+        teammgr.doTask();
+        ASSERT_NE(mockCallArgs.size(), 0);
+        EXPECT_NE(mockCallArgs.front().find("/usr/bin/teamd -r -t PortChannel807"), std::string::npos);
+
+        size_t calls_after_create = mockCallArgs.size();
+        mockKillCommands.clear();
+
+        cfg_lag_table.set("PortChannel807", { { "admin_status", "up" },
+                                            { "mtu", "9100" },
+                                            { "lacp_key", "auto" },
+                                            { "min_links", "1" },
+                                            { "active", "false" } });
+        teammgr.addExistingData(&cfg_lag_table);
+        teammgr.doTask();
+
+        bool saw_active_set = false;
+        bool saw_recreate = false;
+        for (size_t i = calls_after_create; i < mockCallArgs.size(); i++)
+        {
+            const auto &cmd = mockCallArgs[i];
+            if (cmd.find("state item set") != std::string::npos &&
+                cmd.find("\"runner.active\"") != std::string::npos &&
+                cmd.find("\"false\"") != std::string::npos)
+            {
+                saw_active_set = true;
+            }
+            if (cmd.find("/usr/bin/teamd -r -t PortChannel807") != std::string::npos)
+            {
+                saw_recreate = true;
+            }
+        }
+
+        EXPECT_TRUE(saw_active_set);
+        EXPECT_FALSE(saw_recreate);
+        for (const auto &k : mockKillCommands)
+        {
+            EXPECT_EQ(k.second, 0);
+        }
+    }
+
+    TEST_F(TeamMgrTest, testActiveModeChangeWhileTeamdGoneRecreatesWithNewMode)
+    {
+        swss::TeamMgr teammgr(m_config_db.get(), m_app_db.get(), m_state_db.get(), cfg_lag_tables);
+        swss::Table cfg_lag_table = swss::Table(m_config_db.get(), CFG_LAG_TABLE_NAME);
+        cfg_lag_table.set("PortChannel808", { { "admin_status", "up" },
+                                            { "mtu", "9100" },
+                                            { "lacp_key", "auto" },
+                                            { "min_links", "1" },
+                                            { "active", "true" } });
+        teammgr.addExistingData(&cfg_lag_table);
+        teammgr.doTask();
+        ASSERT_NE(mockCallArgs.size(), 0);
+        EXPECT_NE(mockCallArgs.front().find("/usr/bin/teamd -r -t PortChannel808"), std::string::npos);
+
+        // teamd has exited and the LAG netdevice is gone
+        mockAlivePids.erase(7781);
+        mockMissingLinks.insert("PortChannel808");
+        size_t calls_after_create = mockCallArgs.size();
+
+        cfg_lag_table.set("PortChannel808", { { "admin_status", "up" },
+                                            { "mtu", "9100" },
+                                            { "lacp_key", "auto" },
+                                            { "min_links", "1" },
+                                            { "active", "false" } });
+        teammgr.addExistingData(&cfg_lag_table);
+        teammgr.doTask();
+
+        bool saw_active_set = false;
+        bool saw_recreate_passive = false;
+        for (size_t i = calls_after_create; i < mockCallArgs.size(); i++)
+        {
+            const auto &cmd = mockCallArgs[i];
+            if (cmd.find("state item set") != std::string::npos &&
+                cmd.find("runner.active") != std::string::npos)
+            {
+                saw_active_set = true;
+            }
+            if (cmd.find("/usr/bin/teamd -r -t PortChannel808") != std::string::npos &&
+                cmd.find("\"active\":false") != std::string::npos)
+            {
+                saw_recreate_passive = true;
+            }
+        }
+
+        EXPECT_FALSE(saw_active_set);
+        EXPECT_TRUE(saw_recreate_passive);
     }
 
     TEST_F(TeamMgrTest, testSleepDuringCleanup)
@@ -368,7 +579,8 @@ namespace teammgr_ut
         }
         teammgr.addExistingData(&cfg_lag_table);
         teammgr.doTask();
-        ASSERT_EQ(mockCallArgs.size(), 60);
+        // 20 lags * (teamd + ip link show + admin + mtu)
+        ASSERT_EQ(mockCallArgs.size(), 80);
         std::chrono::steady_clock::time_point begin = std::chrono::steady_clock::now();
         teammgr.cleanTeamProcesses();
         std::chrono::steady_clock::time_point end = std::chrono::steady_clock::now();
@@ -525,5 +737,160 @@ namespace teammgr_ut
         EXPECT_TRUE(std::any_of(values.begin(), values.end(), [](const auto &fv) {
             return fvField(fv) == "system_mac" && fvValue(fv) == "02:03:04:05:06:07";
         }));
+    }
+
+    static std::string findTeamdStartCmd(const std::string &alias)
+    {
+        for (const auto &cmd : mockCallArgs)
+        {
+            if (cmd.find("/usr/bin/teamd -r -t " + alias) != std::string::npos)
+            {
+                return cmd;
+            }
+        }
+        return "";
+    }
+
+    TEST_F(TeamMgrTest, testAddLagLacpModePassive)
+    {
+        swss::TeamMgr teammgr(m_config_db.get(), m_app_db.get(), m_state_db.get(), cfg_lag_tables);
+        swss::Table cfg_lag_table(m_config_db.get(), CFG_LAG_TABLE_NAME);
+        cfg_lag_table.set("PortChannel701", { { "admin_status", "up" },
+                                            { "mtu", "9100" },
+                                            { "lacp_key", "auto" },
+                                            { "active", "false" } });
+        teammgr.addExistingData(&cfg_lag_table);
+        teammgr.doTask();
+
+        std::string cmd = findTeamdStartCmd("PortChannel701");
+        ASSERT_FALSE(cmd.empty());
+        EXPECT_NE(cmd.find("\"active\":false"), std::string::npos);
+        EXPECT_EQ(cmd.find("\"active\":true"), std::string::npos);
+    }
+
+    TEST_F(TeamMgrTest, testAddLagLacpModeActive)
+    {
+        swss::TeamMgr teammgr(m_config_db.get(), m_app_db.get(), m_state_db.get(), cfg_lag_tables);
+        swss::Table cfg_lag_table(m_config_db.get(), CFG_LAG_TABLE_NAME);
+        cfg_lag_table.set("PortChannel702", { { "admin_status", "up" },
+                                            { "mtu", "9100" },
+                                            { "lacp_key", "auto" },
+                                            { "active", "true" } });
+        teammgr.addExistingData(&cfg_lag_table);
+        teammgr.doTask();
+
+        std::string cmd = findTeamdStartCmd("PortChannel702");
+        ASSERT_FALSE(cmd.empty());
+        EXPECT_NE(cmd.find("\"active\":true"), std::string::npos);
+    }
+
+    TEST_F(TeamMgrTest, testAddLagLacpModeDefaultsToActive)
+    {
+        swss::TeamMgr teammgr(m_config_db.get(), m_app_db.get(), m_state_db.get(), cfg_lag_tables);
+        swss::Table cfg_lag_table(m_config_db.get(), CFG_LAG_TABLE_NAME);
+        cfg_lag_table.set("PortChannel703", { { "admin_status", "up" },
+                                            { "mtu", "9100" },
+                                            { "lacp_key", "auto" } });
+        teammgr.addExistingData(&cfg_lag_table);
+        teammgr.doTask();
+
+        std::string cmd = findTeamdStartCmd("PortChannel703");
+        ASSERT_FALSE(cmd.empty());
+        EXPECT_NE(cmd.find("\"active\":true"), std::string::npos);
+    }
+
+    static std::vector<std::string> findRunnerSetCmds(const std::string &alias)
+    {
+        std::vector<std::string> cmds;
+        const std::string prefix = "/usr/bin/teamdctl \"" + alias + "\" state item set ";
+        for (const auto &cmd : mockCallArgs)
+        {
+            if (cmd.find(prefix) == 0)
+            {
+                cmds.push_back(cmd.substr(prefix.size()));
+            }
+        }
+        return cmds;
+    }
+
+    struct TeamMgrRunnerUpdateTest : public TeamMgrTest
+    {
+        std::shared_ptr<swss::TeamMgr> m_teammgr;
+        std::shared_ptr<swss::Table> m_cfgLagTable;
+
+        void createLag(const std::string &alias, const std::vector<swss::FieldValueTuple> &fvs)
+        {
+            m_teammgr = std::make_shared<swss::TeamMgr>(m_config_db.get(), m_app_db.get(), m_state_db.get(), cfg_lag_tables);
+            m_cfgLagTable = std::make_shared<swss::Table>(m_config_db.get(), CFG_LAG_TABLE_NAME);
+            updateLag(alias, fvs);
+            ASSERT_FALSE(findTeamdStartCmd(alias).empty());
+            mockCallArgs.clear();
+        }
+
+        void updateLag(const std::string &alias, const std::vector<swss::FieldValueTuple> &fvs)
+        {
+            m_cfgLagTable->del(alias);
+            m_cfgLagTable->set(alias, fvs);
+            m_teammgr->addExistingData(m_cfgLagTable.get());
+            m_teammgr->doTask();
+        }
+    };
+
+    TEST_F(TeamMgrRunnerUpdateTest, testFailedActiveUpdateIsRetried)
+    {
+        createLag("PortChannel714", { { "admin_status", "up" },
+                                      { "mtu", "9100" } });
+
+        mock_teamdctl_state_set_fail = true;
+        updateLag("PortChannel714", { { "admin_status", "up" },
+                                      { "mtu", "9100" },
+                                      { "active", "false" } });
+        std::vector<std::string> expected = { "\"runner.active\" \"false\"" };
+        EXPECT_EQ(findRunnerSetCmds("PortChannel714"), expected);
+        EXPECT_TRUE(findTeamdStartCmd("PortChannel714").empty());
+
+        mock_teamdctl_state_set_fail = false;
+        mockCallArgs.clear();
+        m_teammgr->doTask();
+        EXPECT_EQ(findRunnerSetCmds("PortChannel714"), expected);
+        EXPECT_TRUE(findTeamdStartCmd("PortChannel714").empty());
+
+        mockCallArgs.clear();
+        m_teammgr->doTask();
+        EXPECT_TRUE(findRunnerSetCmds("PortChannel714").empty());
+    }
+
+    TEST_F(TeamMgrRunnerUpdateTest, testFailedRecreateReaddsMembersOnRetry)
+    {
+        swss::Table cfg_lag_member_table(m_config_db.get(), CFG_LAG_MEMBER_TABLE_NAME);
+        cfg_lag_member_table.set("PortChannel715|Ethernet0", { { "NULL", "NULL" } });
+        createLag("PortChannel715", { { "admin_status", "up" },
+                                      { "mtu", "9100" } });
+
+        // teamd and the netdev are gone, and teamd fails to start again.
+        mockMissingLinks.insert("PortChannel715");
+        mock_teamd_start_fail = true;
+        updateLag("PortChannel715", { { "admin_status", "up" },
+                                      { "mtu", "9100" },
+                                      { "min_links", "2" } });
+        EXPECT_FALSE(findTeamdStartCmd("PortChannel715").empty());
+
+        mockMissingLinks.clear();
+        mock_teamd_start_fail = false;
+        mockCallArgs.clear();
+        m_teammgr->doTask();
+
+        std::string start = findTeamdStartCmd("PortChannel715");
+        ASSERT_FALSE(start.empty());
+        EXPECT_NE(start.find("\"min_ports\":2"), std::string::npos);
+        bool saw_member_add = false;
+        for (const auto &cmd : mockCallArgs)
+        {
+            if (cmd.find("port add \"Ethernet0\"") != std::string::npos)
+            {
+                saw_member_add = true;
+            }
+        }
+        EXPECT_TRUE(saw_member_add);
     }
 }
